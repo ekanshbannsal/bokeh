@@ -5,6 +5,7 @@ import {empty, display, undisplay, div} from "core/dom"
 import type * as p from "core/properties"
 import {take} from "core/util/iterator"
 import {clamp} from "core/util/math"
+import {fetch_completions} from "./completions"
 import {Enum} from "core/kinds"
 import type {Infer} from "core/kinds"
 
@@ -24,13 +25,32 @@ export class AutocompleteInputView extends TextInputView {
 
   protected menu: HTMLElement
 
+  protected _request: AbortController | null = null
+
+  override connect_signals(): void {
+    super.connect_signals()
+    this.on_change([this.model.properties.completions, this.model.properties.completions_url], () => {
+      void this._toggle_menu()
+    })
+  }
+
+  override remove(): void {
+    this._request?.abort()
+    super.remove()
+  }
+
+  override change_input_value(): void {
+    super.change_input_value()
+    void this._toggle_menu()
+  }
+
   override stylesheets(): StyleSheetLike[] {
     return [...super.stylesheets(), dropdown_css]
   }
 
   override render(): void {
     super.render()
-    this.input_el.addEventListener("focusin", () => this._toggle_menu())
+    this.input_el.addEventListener("focusin", () => void this._toggle_menu())
 
     this.menu = div({class: [dropdown.menu, dropdown.below]})
     this.menu.addEventListener("click", (event) => this._menu_click(event))
@@ -89,15 +109,38 @@ export class AutocompleteInputView extends TextInputView {
     return completions
   }
 
-  protected _toggle_menu(): void {
+  protected async _toggle_menu(): Promise<void> {
     const {value} = this.input_el
+
+    this._request?.abort()
+    this._request = null
 
     if (value.length < this.model.min_characters) {
       this._hide_menu()
       return
     }
 
-    const completions = this.compute_completions(value)
+    const {completions_url} = this.model
+    const request = completions_url != null ? new AbortController() : null
+    const completions: string[] = await (async () => {
+      if (completions_url == null || request == null) {
+        return this.compute_completions(value)
+      }
+      this._request = request
+      this._hide_menu()
+      try {
+        return await fetch_completions(completions_url, value, request.signal)
+      } catch (error) {
+        if (!request.signal.aborted) {
+          console.warn(error)
+        }
+        return []
+      }
+    })()
+
+    if (request?.signal.aborted == true || value != this.input_el.value) {
+      return
+    }
     this._update_completions(completions)
 
     if (completions.length == 0) {
@@ -180,7 +223,7 @@ export class AutocompleteInputView extends TextInputView {
         break
       }
       default:
-        this._toggle_menu()
+        break
     }
   }
 }
@@ -190,6 +233,7 @@ export namespace AutocompleteInput {
 
   export type Props = TextInput.Props & {
     completions: p.Property<string[]>
+    completions_url: p.Property<string | null>
     min_characters: p.Property<number>
     max_completions: p.Property<number | null>
     case_sensitive: p.Property<boolean>
@@ -209,6 +253,7 @@ export class AutocompleteInput extends TextInput {
 
     this.define<AutocompleteInput.Props>(({Bool, Int, Str, List, NonNegative, Positive, Nullable}) => ({
       completions:    [ List(Str), [] ],
+      completions_url: [ Nullable(Str), null ],
       min_characters: [ NonNegative(Int), 2 ],
       max_completions: [ Nullable(Positive(Int)), null ],
       case_sensitive: [ Bool, true ],
